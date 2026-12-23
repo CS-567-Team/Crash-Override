@@ -12,7 +12,7 @@
 
 import * as THREE from "three";
 import { buildRoom, snapTarget } from "./room.js";
-import { ROLE_COLORS, participantFromUrl, fetchSession, fetchTrial, InteractionLog, submitDecision, debug } from "./common.js";
+import { ROLE_COLORS, participantFromUrl, fetchSession, fetchLinks, fetchTrial, InteractionLog, submitDecision, debug } from "./common.js";
 
 window.addEventListener("error", (event) => debug("error", { message: event.message, where: `${event.filename}:${event.lineno}` }));
 window.addEventListener("unhandledrejection", (event) => debug("error", { message: String(event.reason) }));
@@ -325,17 +325,13 @@ class DecisionPanel extends Panel {
   async send() {
     if (!this.ready() || this.sending) return;
     this.sending = true;
-    this.status = "Saving…";
-    this.draw();
-    try {
-      await submitDecision({ cacheId: this.trial.cache_id, participant, decision: this.decision,
-                             responses: this.responses, log });
-      await showNext();
-    } catch (error) {
-      this.sending = false;
-      this.status = error.message;
-      this.draw();
-    }
+    // Decision time stops here; the questionnaire is answered outside VR and timed separately.
+    const pending = { cacheId: this.trial.cache_id, participant, decision: this.decision,
+                      responses: { ...this.responses }, decisionSeconds: log.elapsed(),
+                      interactions: [...log.events] };
+    log.add("decision_submitted", this.decision);
+    this.message("Decision recorded. Please answer the short questionnaire on the page in front of you.");
+    await openQuestionnaire(this.trial, this.position, pending);
   }
 
   draw() {
@@ -440,8 +436,26 @@ function resetLayout() {
   allPanels().forEach((panel) => panel.resetPlacement());
   controllers.forEach((c) => { c.userData.held = null; });
   snapPreview.visible = false;
-  rig.position.set(0, 0, 0);
-  rig.rotation.set(0, 0, 0);
+  recenter();
+}
+
+// Put the participant back at the layout's center, facing the front panel, from wherever
+// they are standing or facing now (in the headset, turning or stepping in the room changes
+// the head pose, so only zeroing the rig could leave the panels behind or beside them).
+function recenter() {
+  if (!renderer.xr.isPresenting) {
+    rig.position.set(0, 0, 0);
+    rig.rotation.set(0, 0, 0);
+    return;
+  }
+  // While presenting, three.js keeps `camera` (a child of the rig) at the head pose
+  // relative to the rig, so its local position and rotation are the tracked head.
+  const local = camera.position.clone();
+  const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  const yaw = Math.atan2(-forward.x, -forward.z);
+  rig.rotation.set(0, -yaw, 0);
+  local.y = 0;
+  rig.position.copy(local.applyAxisAngle(UP, -yaw).negate());
 }
 
 scene.add(decisionPanel.mesh);
@@ -486,9 +500,15 @@ async function showNext() {
   } else if (!next.cache_id) {
     decisionPanel.message(`Trial ${next.position} has no generated agent output yet (${next.task}, ${next.architecture}). Please tell the researcher.`);
   } else if (next.display !== "xr") {
+    // In a remote session, give the exact laptop link (with their ID) so nobody has to explain it.
+    const links = await fetchLinks();
+    const laptop = links["2d"] ? `${links["2d"]}/?pid=${encodeURIComponent(participant)}` : "";
     decisionPanel.message(vrStarted
-      ? "The VR part is complete. Please remove the headset and continue on the laptop."
-      : `Hello, ${participant}. The VR part starts after the laptop trials. This screen will update by itself when it is time.`);
+      ? "The VR part is complete. Please remove the headset and continue on your laptop." +
+        (laptop ? `\n\nOn your laptop, open the 2D link from your email, or type:\n${laptop}` : "")
+      : `Hello, ${participant}. The VR part starts after the laptop trials.` +
+        (laptop ? `\n\nPlease start on your laptop: open the 2D link from your email, or type:\n${laptop}` : "") +
+        "\n\nThis screen will update by itself when it is time.");
     waitForVrTurn();
   } else {
     decisionPanel.message(`${vrStarted ? "" : VR_INTRO}Trial ${next.position} of 6 is ready.`,
@@ -506,6 +526,86 @@ async function startTrial(next) {
   log.restart();
   gaze.logged = null;
   log.add("trial_start", trial.cache_id);
+}
+
+// ---------------------------------------------------------------- questionnaire
+
+// NASA-TLX after each VR trial, shown as a normal web page: the participant leaves VR to
+// answer it and presses Enter VR again for the next trial.
+const form = document.getElementById("questionnaire");
+let questionnaireOpen = false;
+
+function element(tag, attributes = {}, text = "") {
+  const node = document.createElement(tag);
+  Object.entries(attributes).forEach(([name, value]) => node.setAttribute(name, value));
+  if (text) node.textContent = text;
+  return node;
+}
+
+async function openQuestionnaire(trial, position, pending) {
+  questionnaireOpen = true;
+  if (renderer.xr.isPresenting) {
+    try { await renderer.xr.getSession().end(); } catch (error) { debug("end_vr_failed", { message: error.message }); }
+  }
+  enterButton.hidden = true;
+  const opened = performance.now();
+  const ratings = {};
+
+  form.replaceChildren();
+  const inner = element("div", { class: "inner" });
+  inner.append(element("h1", {}, `Trial ${position} of 6: a few questions`), element("p", {}, trial.questionnaire_intro));
+  for (const scale of trial.workload) {
+    const box = element("div", { class: "scale unset" });
+    const value = element("span", { class: "value" }, "not rated yet");
+    const slider = element("input", { type: "range", min: "0", max: "100", step: "5", value: "50",
+                                       "aria-label": scale.name });
+    slider.addEventListener("input", () => {
+      ratings[scale.id] = Number(slider.value);
+      value.textContent = slider.value;
+      box.classList.remove("unset");
+    });
+    const heading = element("h2", {}, `${scale.name}: `);
+    heading.append(value);
+    const ends = element("div", { class: "ends" });
+    ends.append(element("span", {}, `0 = ${scale.low}`), element("span", {}, `100 = ${scale.high}`));
+    box.append(heading, element("p", {}, scale.text), slider, ends);
+    inner.append(box);
+  }
+  const error = element("div", { class: "error" });
+  const submit = element("button", { type: "submit" }, "Submit and continue");
+  inner.append(error, submit);
+  form.append(inner);
+  form.hidden = false;
+  form.scrollTop = 0;
+  form.oninput = () => { if (!submit.disabled) error.textContent = ""; };
+
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const missing = trial.workload.filter((scale) => ratings[scale.id] === undefined).map((scale) => scale.name);
+    if (missing.length) {
+      error.textContent = `Please move the slider for: ${missing.join(", ")}.`;
+      return;
+    }
+    submit.disabled = true;
+    error.textContent = "Saving…";
+    try {
+      await submitDecision({ ...pending, questionnaire: {
+        workload: ratings,
+        questionnaire_seconds: Number(((performance.now() - opened) / 1000).toFixed(3)) } });
+    } catch (failure) {
+      submit.disabled = false;
+      error.textContent = failure.message;
+      return;
+    }
+    form.hidden = true;
+    questionnaireOpen = false;
+    await showNext();
+    const { next } = await fetchSession(participant);
+    enterButton.hidden = !(next?.display === "xr") || enterButton.disabled;
+    hint.textContent = next?.display === "xr"
+      ? `Saved. Press Enter VR to start trial ${next.position} of 6.`
+      : decisionPanel.text;
+  };
 }
 
 // ---------------------------------------------------------------- pointing
@@ -756,7 +856,7 @@ renderer.xr.addEventListener("sessionstart", () => {
   enterButton.hidden = true;
   debug("entered_vr", { referenceSpace: "local" });
 });
-renderer.xr.addEventListener("sessionend", () => { enterButton.hidden = false; });
+renderer.xr.addEventListener("sessionend", () => { enterButton.hidden = questionnaireOpen; });
 setUpEnterButton();
 
 if (!participant) {

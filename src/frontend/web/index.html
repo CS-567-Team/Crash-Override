@@ -18,6 +18,12 @@
 </main>
 <script>
   const input = document.getElementById("participant");
+  // The emailed link ends in ?pid=p03: start straight away with that ID.
+  const fromLink = (new URLSearchParams(location.search).get("pid") || "").trim();
+  if (fromLink) {
+    try { localStorage.setItem("participant", fromLink); } catch {}
+    location.replace(`xr.html?participant=${encodeURIComponent(fromLink)}`);
+  }
   try { input.value = localStorage.getItem("participant") || ""; } catch {}
   document.getElementById("start").addEventListener("submit", (event) => {
     event.preventDefault();

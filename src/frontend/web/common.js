@@ -11,7 +11,9 @@ export const ROLE_COLORS = {
 };
 
 export function participantFromUrl() {
-  return new URLSearchParams(location.search).get("participant") || "";
+  // ?pid= is the short form used in the emailed links.
+  const params = new URLSearchParams(location.search);
+  return (params.get("participant") || params.get("pid") || "").trim();
 }
 
 async function getJson(url) {
@@ -22,6 +24,7 @@ async function getJson(url) {
 }
 
 export const fetchSession = (participant) => getJson(`/api/session/${encodeURIComponent(participant)}`);
+export const fetchLinks = () => getJson("/api/links").catch(() => ({}));
 export const fetchTrial = (cacheId) => getJson(`/api/trials/${encodeURIComponent(cacheId)}`);
 
 // Timestamped interaction events, e.g. when each section was first looked at.
@@ -45,13 +48,16 @@ export class InteractionLog {
   }
 }
 
-export async function submitDecision({ cacheId, participant, decision, responses, log }) {
+// decisionSeconds and interactions are captured when the participant submits the decision,
+// so the questionnaire that follows does not count toward decision time.
+export async function submitDecision({ cacheId, participant, decision, responses, decisionSeconds,
+                                       interactions, questionnaire }) {
   const response = await fetch("/api/decisions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       cache_id: cacheId, participant_id: participant, display: "xr", decision, responses,
-      decision_seconds: log.elapsed(), interactions: log.events,
+      decision_seconds: decisionSeconds, interactions, questionnaire,
     }),
   });
   const data = await response.json();

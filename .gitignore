@@ -11,6 +11,8 @@ venv/
 # Runtime experiment files
 runtime/*
 !runtime/.gitkeep
+# Cached agent responses
+!runtime/cache/
 
 # Frontend
 node_modules/
@@ -19,3 +21,6 @@ dist/
 # Editor / OS
 .vscode/
 .DS_Store
+# cloudflared binary (see HOSTING.md)
+cloudflared
+cloudflared.exe

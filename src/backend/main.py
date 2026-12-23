@@ -31,7 +31,7 @@ def main() -> None:
                           choices=[a.value for a in Architecture],
                           default=Architecture.PLANNER_PROGRAMMER_REVIEWER.value)
     generate.add_argument("--provider", 
-                          choices=["demo", "demo-seeded", "openai"], 
+                          choices=["demo", "demo-seeded", "openai", "openai-seeded"], 
                           default="demo")
     generate.add_argument("--model", 
                           help="Override OPENAI_MODEL for all three roles")
@@ -81,6 +81,10 @@ def main() -> None:
                        type=Path,
                        default=PROJECT_ROOT / "runtime")
 
+    host_cmd = commands.add_parser("host",
+                               help="Run a remote study: both apps plus public tunnel links (HOSTING.md)")
+    host_cmd.add_argument("--runtime", type=Path, default=PROJECT_ROOT / "runtime")
+
     analyze = commands.add_parser("analyze",
                                   help="Export decision metrics to CSV for analysis")
     analyze.add_argument("--runtime",
@@ -118,10 +122,15 @@ def main() -> None:
     try:
         if args.command == "generate":
             
-            if args.provider == "openai":
+            if args.provider in ("openai", "openai-seeded"):
                 
                 load_dotenv(PROJECT_ROOT / ".env")
                 provider = OpenAIProvider(args.model)
+                
+                if args.provider == "openai-seeded":
+                    # Live gpt-4.1 everywhere, planted bugs on the seeded tasks (researcher-only)
+                    from .services.demo_provider import SeededProvider
+                    provider = SeededProvider(provider)
                 
             else:
                 
@@ -180,6 +189,11 @@ def main() -> None:
                   f"(skipped {report['skipped']} already there).")
             for participant, stats in sorted(report["participants"].items()):
                 print(f"  {participant}: {stats['trials']} trials, {stats['correct']} correct")
+
+        elif args.command == "host":
+
+            from .host import host as run_host
+            run_host(args.runtime)
 
         elif args.command == "serve":
 

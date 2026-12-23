@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from src.backend.edition import PARTICIPANT_EDITION  # noqa: E402
+from src.backend.links import participant_link, read_links  # noqa: E402
 from src.backend.experiment.plan import next_trial, session_plan  # noqa: E402
 from src.backend.experiment.presentation import build_sections, load_context  # noqa: E402
 from src.backend.experiment.session import TrialSession  # noqa: E402
@@ -31,6 +32,13 @@ DECISIONS = RUNTIME / "decisions.jsonl"
 
 st.set_page_config(page_title="Code Review Study", layout="wide")
 context = load_context()
+links = read_links(RUNTIME)  # public links while `main host` runs; {} in a local session
+
+
+def on_this_computer() -> bool:
+    """True when the page is opened on the hosting computer, not through a public link."""
+    host = (st.context.headers.get("Host") or "").split(":")[0]
+    return host in ("localhost", "127.0.0.1", "")
 
 
 def text_to_markdown(text: str) -> str:
@@ -92,6 +100,10 @@ def run_trial(participant: str, trial: dict, preview: bool = False) -> None:
     if key not in st.session_state:
         st.session_state[key] = {"start": time.time(), "events": [], "viewed": None}
 
+    if st.session_state[key].get("pending"):
+        run_questionnaire(participant, trial, result, key)
+        return
+
     heading = "Preview (not recorded)" if preview else f"Trial {trial['position']} of 6"
     st.title(f"{heading}: {result.task['title']}")
     st.write("Read each section from left to right, then make your decision at the bottom of the page.")
@@ -128,11 +140,40 @@ def run_trial(participant: str, trial: dict, preview: bool = False) -> None:
             st.error("Please answer both questions and choose Accept or Reject.")
             return
         log_event(key, "choose", decision.split()[0].lower())
+        # Decision time stops here; the questionnaire on the next page is timed separately.
+        now = time.time()
+        st.session_state[key]["pending"] = {
+            "decision": decision.split()[0].lower(), "decision_seconds": now - st.session_state[key]["start"],
+            "responses": responses, "questionnaire_start": now}
+        st.rerun()
+
+
+def run_questionnaire(participant: str, trial: dict, result, key: str) -> None:
+    """NASA-TLX after the decision. Saving it records the trial."""
+    pending = st.session_state[key]["pending"]
+    st.title(f"Trial {trial['position']} of 6: a few questions")
+    st.write(context["questionnaire_intro"])
+    with st.form(key=f"{key}:questionnaire"):
+        workload = {}
+        for scale in context["workload"]:
+            st.markdown(f"**{scale['name']}**: {scale['text']}")
+            workload[scale["id"]] = st.radio(
+                f"{scale['name']} (0 = {scale['low']}, 100 = {scale['high']})", list(range(0, 101, 5)),
+                index=None, horizontal=True, key=f"{key}:tlx:{scale['id']}")
+            st.caption(f"0 = {scale['low']}  ·  100 = {scale['high']}")
+        submitted = st.form_submit_button("Submit and continue", type="primary")
+
+    if submitted:
+        if any(value is None for value in workload.values()):
+            st.error("Please rate all six scales.")
+            return
         session = TrialSession(participant, "2d", result)
         session.present()
-        session.record_decision(decision.split()[0].lower(), DECISIONS,
-                                decision_seconds=time.time() - st.session_state[key]["start"],
-                                responses=responses, interactions=st.session_state[key]["events"])
+        session.record_decision(
+            pending["decision"], DECISIONS, decision_seconds=pending["decision_seconds"],
+            responses=pending["responses"], interactions=st.session_state[key]["events"],
+            questionnaire={"workload": workload,
+                           "questionnaire_seconds": time.time() - pending["questionnaire_start"]})
         st.rerun()
 
 
@@ -149,7 +190,12 @@ def wait_for_vr(participant: str) -> None:
 
 with st.sidebar:
     st.header("Session")
-    participant = st.text_input("Participant ID", placeholder="p01").strip()
+    # The emailed link ends in ?pid=p03, so the ID is filled in already.
+    if "participant_id" not in st.session_state:
+        st.session_state["participant_id"] = st.query_params.get("pid", "").strip()
+    participant = st.text_input("Participant ID", placeholder="p01", key="participant_id").strip()
+    if participant and st.query_params.get("pid") != participant:
+        st.query_params["pid"] = participant  # so a page refresh keeps the ID
     plan = []
     if participant:
         try:
@@ -162,7 +208,8 @@ with st.sidebar:
             st.write(f"{mark} Trial {trial['position']}: {where}")
 
     preview, labels = "(off)", {}
-    if not PARTICIPANT_EDITION:
+    # Hidden from public links, so participants cannot browse the trials.
+    if not PARTICIPANT_EDITION and on_this_computer():
         with st.expander("Researcher preview"):
             caches = sorted((RUNTIME / "cache").glob("response_*.json"), key=lambda p: int(p.stem.split("_")[1]))
             for path in caches:
@@ -191,7 +238,10 @@ elif plan:
             st.rerun()
     elif upcoming is None:
         st.title("All trials complete")
-        if PARTICIPANT_EDITION:
+        if links:
+            st.success("Thank you for taking part! Your answers are saved, so there is nothing to send. "
+                       "You can close this page and the headset browser.")
+        elif PARTICIPANT_EDITION:
             st.success("Thank you for taking part! Please email the researcher this file:")
             st.code(str(DECISIONS), language=None)
         else:
@@ -215,7 +265,13 @@ elif plan:
         st.markdown(f"Please put on the headset and press the big blue **Enter VR** button in front of you. "
                     f"Your next {remaining} trials are in VR.\n\n"
                     "When the headset tells you the VR part is complete, take it off and come back here.")
-        if PARTICIPANT_EDITION:
+        if links.get("vr"):
+            vr_link = participant_link(links["vr"], participant)
+            st.markdown("**How to open the VR part:** put on your Quest, open the **Browser** app, and either "
+                        "open the email we sent you and tap the **VR link**, or type this address:")
+            st.code(vr_link, language=None)
+            st.markdown(f"Your ID **{participant}** is already in the link. Keep this page open.")
+        elif PARTICIPANT_EDITION:
             st.caption("In the headset browser, open the address printed by the serve command "
                        f"and enter the ID {participant} (see README, step 4).")
         else:
