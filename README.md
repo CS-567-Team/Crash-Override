@@ -12,6 +12,8 @@ Repository Structure
 
     Proposal: Drafts and notes for the upcoming project proposal.
 
+    Paper: Final paper, "Layered Agentic AI Workflows for Human-Centric Software Development" (Mills and Ferrell, CS 567, Fall 2026).
+
     src: Source code for human centric agent models.
 
     test: Test cases
